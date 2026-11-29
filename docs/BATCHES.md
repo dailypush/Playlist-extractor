@@ -11,6 +11,12 @@ it and its current batch gracefully. The dashboard shows scheduled resumes.
 The Raspberry Pi systemd service uses this mode; ordinary CLI and Docker batch
 commands retain their single-run behavior.
 
+The Pi additionally uses `--required-mount /mnt/playlist-videos`: an absent SMB
+mount waits one minute without escalating the recognition-service backoff.
+A separate NAS timer restores failed mounts when the NAS returns, including
+when the Pi boots first after a power outage. See
+[NAS recovery](RASPBERRY_PI_RECOVERY.md#nas-startup-after-a-power-outage).
+
 Use a persistent batch for a large folder instead of launching parallel scans.
 It runs one recording and one Shazam request at a time, retaining the shared
 cache and each recording's original checkpoint/JSON/CSV outputs.

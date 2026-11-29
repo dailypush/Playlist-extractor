@@ -88,3 +88,47 @@ class UnattendedTests(unittest.TestCase):
         (self.output / 'unattended.json').write_text(json.dumps(dict(status='waiting', pid=123, next_run_at=1000, reason='Scheduled break')))
         with patch.object(dashboard.os, 'kill'), patch.object(dashboard.time, 'time', return_value=100):
             self.assertIn('AUTO RESUME in 15 min', dashboard.automation_line(self.output))
+
+    def test_missing_mount_waits_without_worker_then_resumes(self):
+        stop = threading.Event()
+        child = Mock(returncode=0)
+        child.poll.return_value = 0
+        def waiting(*args):
+            state = json.loads((self.output / 'unattended.json').read_text())
+            self.assertEqual(state['failures'], 0)
+            self.assertIn('NAS mount unavailable', state['reason'])
+            launch.assert_not_called()
+        with patch.object(unattended, 'mounted', side_effect=[False, False, True]), patch.object(unattended, 'wait_until', side_effect=waiting) as wait, patch.object(unattended.subprocess, 'Popen', return_value=child) as launch, patch.object(unattended, 'outcome', return_value='finished'), patch.object(Path, 'resolve', side_effect=AssertionError('must not access NAS')):
+            self.assertEqual(unattended.run(self.source, self.output, stop, Path('/nas')), 0)
+        self.assertEqual(wait.call_count, 2)
+        launch.assert_called_once()
+
+    def test_manual_stop_during_mount_wait_does_not_start_worker(self):
+        stop = threading.Event()
+        with patch.object(unattended, 'mounted', return_value=False), patch.object(stop, 'wait', side_effect=lambda seconds: stop.set() or True), patch.object(unattended.subprocess, 'Popen') as launch:
+            unattended.run(self.source, self.output, stop, Path('/nas'))
+        launch.assert_not_called()
+        self.assertEqual(json.loads((self.output / 'unattended.json').read_text())['status'], 'stopped')
+
+    def test_mount_lost_during_worker_uses_short_wait(self):
+        stop = threading.Event()
+        child = Mock(returncode=1)
+        child.poll.return_value = 1
+        def waiting(*args):
+            state = json.loads((self.output / 'unattended.json').read_text())
+            self.assertEqual(state['failures'], 0)
+            self.assertLessEqual(state['next_run_at'] - unattended.time.time(), 60)
+            self.assertEqual(state['last_error'], 'NAS mount unavailable')
+            stop.set()
+        with patch.object(unattended, 'mounted', side_effect=[True, False]), patch.object(unattended, 'wait_until', side_effect=waiting), patch.object(unattended.subprocess, 'Popen', return_value=child), patch.object(unattended, 'outcome', return_value='error'):
+            unattended.run(self.source, self.output, stop, Path('/nas'))
+
+    def test_provider_backoff_is_preserved_with_mount_guard(self):
+        (self.output / 'unattended.json').write_text(json.dumps(dict(
+            source=str(self.source), status='waiting', failures=4,
+            next_run_at=unattended.time.time() + 21600, reason='Provider failure')))
+        stop = threading.Event()
+        with patch.object(unattended, 'wait_until', side_effect=lambda *args: stop.set()), patch.object(unattended.subprocess, 'Popen') as launch:
+            unattended.run(self.source, self.output, stop, Path('/nas'))
+        launch.assert_not_called()
+        self.assertEqual(json.loads((self.output / 'unattended.json').read_text())['failures'], 4)

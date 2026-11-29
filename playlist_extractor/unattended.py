@@ -13,10 +13,11 @@ import traceback
 
 from .scanner import save
 from . import diagnostics
+from .nas_recovery import mounted
 
 
-def queue_path(source, output):
-    identity = dict(source=str(source.resolve()), interval=45, refine=True, version=1)
+def queue_path(source, output, *, resolve=True):
+    identity = dict(source=str(source.resolve() if resolve else source), interval=45, refine=True, version=1)
     key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:12]
     return output / 'batches' / key / 'queue.json'
 
@@ -51,7 +52,7 @@ def wait_until(deadline, stop, heartbeat):
             return
 
 
-def run(source, output, stop):
+def run(source, output, stop, required_mount=None):
     output.mkdir(parents=True, exist_ok=True)
     status_path = output / 'unattended.json'
     state = dict(pid=os.getpid(), source=str(source), status='starting', failures=0)
@@ -68,7 +69,8 @@ def run(source, output, stop):
     log('service_started', source=str(source))
     # Resolve queue identity once, never from the heartbeat: resolving the
     # source repeatedly can itself block on an unavailable SMB mount.
-    queue_file = queue_path(source, output)
+    queue_file = (queue_path(source, output, resolve=False) if required_mount
+                  else queue_path(source, output))
     try:
         previous = json.loads(status_path.read_text())
         if previous.get('source') == str(source):
@@ -87,8 +89,16 @@ def run(source, output, stop):
         pass
     try:
         while not stop.is_set():
+            if required_mount and not mounted(required_mount):
+                state.update(status='waiting', next_run_at=time.time() + 60,
+                             reason='NAS mount unavailable; checking again in one minute',
+                             last_error='NAS mount unavailable')
+                heartbeat()
+                wait_until(state['next_run_at'], stop, heartbeat)
+                continue
             started = time.time()
-            state.update(status='running', next_run_at=None, updated_at=started)
+            state.update(status='running', next_run_at=None, updated_at=started,
+                         reason=None, last_error=None)
             save(status_path, state)
             command = [sys.executable, '-m', 'playlist_extractor', 'batch', str(source),
                        '--output', str(output), '--max-requests', '500']
@@ -125,6 +135,10 @@ def run(source, output, stop):
                 state['failures'] = 0
                 delay = 15 * 60
                 reason = 'Batch allowance reached; scheduled break'
+            elif required_mount and not mounted(required_mount):
+                delay = 60
+                reason = 'NAS mount unavailable; checking again in one minute'
+                state['last_error'] = 'NAS mount unavailable'
             else:
                 state['failures'] += 1
                 delay = retry_delay(state['failures'])
@@ -155,13 +169,18 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('source', type=Path)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--required-mount', type=Path,
+                        help='Wait for this Linux SMB mount before starting batches; SOURCE must be canonical')
     args = parser.parse_args(argv)
     stop = threading.Event()
     def terminate(*unused):
         stop.set()
     signal.signal(signal.SIGTERM, terminate)
     signal.signal(signal.SIGINT, terminate)
-    return run(args.source.expanduser().resolve(), args.output.expanduser().resolve(), stop)
+    # Do not resolve/stat the NAS path before the mount is ready.
+    source = (Path(os.path.abspath(args.source.expanduser())) if args.required_mount
+              else args.source.expanduser().resolve())
+    return run(source, args.output.expanduser().resolve(), stop, args.required_mount)
 
 
 if __name__ == '__main__':

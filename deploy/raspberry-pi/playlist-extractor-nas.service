@@ -1,0 +1,13 @@
+[Unit]
+Description=Restore playlist NAS mount after NAS startup or outages
+After=network.target cachefilesd.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/playlist-extractor
+ExecStart=/opt/playlist-extractor/.venv/bin/python -m playlist_extractor.nas_recovery --nas-host 192.168.0.109
+TimeoutStartSec=55
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true

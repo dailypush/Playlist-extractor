@@ -1,4 +1,54 @@
-# Automatic recovery from sustained Wi-Fi failures
+# NAS mount and Wi-Fi recovery
+
+## NAS startup after a power outage
+
+The Pi can boot before the NAS is ready. On 2026-11-28 the NAS mount and
+automount were stuck failed after refused SMB connections during boot, even
+though the NAS was reachable again. Resetting the failed units restored the
+existing share without changing its name or credentials.
+
+`playlist-extractor-nas.timer` checks once a minute, starting 30 seconds after
+boot. While the scanner service is active, its helper reads the kernel mount
+table and probes the NAS SMB port with a two-second timeout. If the share is
+missing and the NAS responds, it resets failed mount/automount units and starts
+the existing read-only mount. A failed mount is tried again on a later timer
+tick. Healthy mounts and mounts already starting/stopping are left alone.
+The helper never unmounts, reboots, edits credentials, or starts a manually
+stopped/completed scanner.
+
+The scanner's `--required-mount /mnt/playlist-videos` guard waits in one-minute
+intervals before launching a batch when the SMB mount is absent. It reads local
+kernel metadata without touching NAS paths and does not increase the provider
+failure counter. Mount loss detected after a failed batch also uses this short
+wait. Recognition-service backoff and scheduled breaks remain intact across
+restarts. The deployment uses a canonical source path to preserve queue identity.
+Mounted-but-unresponsive shares still use the existing bounded media timeouts
+and error backoff; this helper specifically repairs missing mounts.
+
+Install `playlist_extractor/nas_recovery.py` and the updated `unattended.py`
+in both deployed package locations, the updated scanner service, and
+`deploy/raspberry-pi/playlist-extractor-nas.service` and `.timer` in
+`/etc/systemd/system/`. Validate the units, reload systemd, restart the scanner
+gracefully, and enable the NAS timer:
+
+```sh
+systemctl daemon-reload
+systemctl restart playlist-extractor
+systemctl enable --now playlist-extractor-nas.timer
+systemctl start playlist-extractor-nas.service
+journalctl -u playlist-extractor-nas.service -n 10 --no-pager
+systemctl list-timers playlist-extractor-nas.timer
+```
+
+Deployment backup: `/var/backups/playlist-nas-recovery-20261129/` (UTC date).
+To roll back, disable/stop the new timer and service, restore the saved scanner
+service and `unattended.py` copies, reload systemd, and restart the scanner.
+The new helper can remain unused; existing checkpoints and the older Wi-Fi
+recovery policy are independent. Tests simulate delayed NAS startup, exhausted
+mount start limits, manual stops, mount loss during a batch, and preserved
+provider backoff without disconnecting the live NAS or rebooting the Pi.
+
+## Automatic recovery from sustained Wi-Fi failures
 
 The DietPi deployment runs `playlist-extractor-recovery.timer` once per minute,
 starting ten minutes after boot. Its service uses the separate
